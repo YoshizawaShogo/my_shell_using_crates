@@ -483,7 +483,7 @@ pub fn run_fzf(
     kind: PickerKind,
 ) -> io::Result<Selection> {
     // 候補が空でもピッカーは開く (種別を切り替えられるようにするため)。
-    run_picker(candidates.to_vec(), None, initial_query, kind)
+    run_picker(candidates.to_vec(), None, None, initial_query, kind)
 }
 
 /// 候補をストリーミングしながら fuzzy 選択させる。
@@ -492,22 +492,35 @@ pub fn run_fzf(
 /// `emit` が false を返したとき (= ピッカーが終了して rx が drop されたとき) は走査を
 /// 中断してよい。これにより巨大なツリーでも「列挙したものから順に表示」でき、
 /// 列挙の途中でも Ctrl+C / Esc で即中断できる。
+///
+/// `fallback` は「通常の候補で絞り込むと 0 件になったとき」に使う候補の生成関数
+/// (Ctrl+T では .gitignore・隠しファイルの除外をやめた列挙)。通常の列挙が終わり、
+/// かつ絞り込み結果が 0 件になったときに初めて起動する (普段は走らせない)。
 pub fn run_fzf_streaming<F>(
     produce: F,
+    fallback: Option<Producer>,
     initial_query: Option<&str>,
     kind: PickerKind,
 ) -> io::Result<Selection>
 where
     F: FnOnce(&mut dyn FnMut(String) -> bool) + Send + 'static,
 {
+    let rx = spawn_producer(Box::new(produce));
+    run_picker(Vec::new(), Some(rx), fallback, initial_query, kind)
+}
+
+/// 候補を逐次生成する関数。`emit` が false を返したら (ピッカーが閉じた) 生成を打ち切る。
+pub type Producer = Box<dyn FnOnce(&mut dyn FnMut(String) -> bool) + Send + 'static>;
+
+/// 候補生成を別スレッドで走らせ、受信側を返す。ピッカーが終了して rx が drop されると
+/// send が Err を返すので emit が false → 生成側はそこで走査を打ち切れる。
+fn spawn_producer(produce: Producer) -> Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    // 候補生成は別スレッドで。ピッカーが終了して rx が drop されると send が Err を
-    // 返すので emit が false → produce 側はそこで走査を打ち切れる。
     std::thread::spawn(move || {
         let mut emit = |s: String| -> bool { tx.send(s).is_ok() };
         produce(&mut emit);
     });
-    run_picker(Vec::new(), Some(rx), initial_query, kind)
+    rx
 }
 
 /// 自前 fuzzy ピッカーの本体。
@@ -528,6 +541,7 @@ struct PickerLayout {
 fn run_picker(
     mut master: Vec<String>,
     rx: Option<Receiver<String>>,
+    mut fallback: Option<Producer>,
     initial_query: Option<&str>,
     kind: PickerKind,
 ) -> io::Result<Selection> {
@@ -540,6 +554,12 @@ fn run_picker(
     let mut offset = 0usize;
     let mut filtered: Vec<String> = Vec::new();
     let mut dirty = true;
+    // 通常の候補で 0 件のときに使う候補 (除外していたものも含む) と、その受信側。
+    let mut fallback_master: Vec<String> = Vec::new();
+    let mut fallback_rx: Option<Receiver<String>> = None;
+    let mut fallback_streaming = false;
+    // いま表示しているのがフォールバック候補か (ラベルで知らせる)
+    let mut showing_fallback = false;
     let mut outcome = Selection::Dismissed;
 
     // 差分描画用: None のとき次ループでフル再描画
@@ -567,9 +587,43 @@ fn run_picker(
             }
         }
 
+        // 1b. フォールバック候補を取り込む (起動済みのときだけ)
+        if let Some(frx) = &fallback_rx {
+            fallback_streaming = true;
+            loop {
+                match frx.try_recv() {
+                    Ok(s) => {
+                        fallback_master.push(s);
+                        dirty = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        fallback_streaming = false;
+                        break;
+                    }
+                }
+            }
+        }
+
         // 2. 絞り込み (クエリ空なら入力順を維持)
         if dirty {
             filtered = filter_candidates(&master, &query);
+            showing_fallback = false;
+            // 通常の候補を列挙し終えても 0 件なら、除外していたものも含めて探す。
+            // 列挙中に切り替えると、通常の候補が届く前に除外対象がちらつくので待つ。
+            if filtered.is_empty() && !streaming {
+                if fallback_rx.is_none()
+                    && let Some(produce) = fallback.take()
+                {
+                    fallback_rx = Some(spawn_producer(produce));
+                    fallback_streaming = true;
+                }
+                let alt = filter_candidates(&fallback_master, &query);
+                if !alt.is_empty() {
+                    filtered = alt;
+                    showing_fallback = true;
+                }
+            }
             if selected >= filtered.len() {
                 selected = filtered.len().saturating_sub(1);
             }
@@ -630,13 +684,25 @@ fn run_picker(
         }
 
         if layout.is_none() {
+            let (total, counting) = if showing_fallback {
+                (fallback_master.len(), fallback_streaming)
+            } else {
+                // 0 件でフォールバックを探している最中も「…」を出す
+                (
+                    master.len(),
+                    streaming || (filtered.is_empty() && fallback_streaming),
+                )
+            };
             draw_picker(
                 &query,
                 &filtered,
                 selected,
                 &mut offset,
-                master.len(),
-                streaming,
+                PickerStatus {
+                    total,
+                    streaming: counting,
+                    fallback: showing_fallback,
+                },
                 kind,
             )?;
             // フル再描画後にレイアウトを計算
@@ -664,7 +730,7 @@ fn run_picker(
         prev_selected = Some(selected);
 
         // 5. キー入力 (ストリーミング中はタイムアウト付き)
-        if streaming && !event::poll(Duration::from_millis(50))? {
+        if (streaming || fallback_streaming) && !event::poll(Duration::from_millis(50))? {
             continue;
         }
         let key = match event::read()? {
@@ -877,6 +943,16 @@ const COLOR_NORMAL: Color = Color::AnsiValue(146); // 灰色寄り淡青
 const COLOR_COUNT: Color = Color::AnsiValue(243); // 灰 (件数表示)
 const COLOR_LABEL: Color = Color::AnsiValue(180); // 淡橙 (ピッカー種別表示)
 
+/// ピッカー右端に出す状態。
+struct PickerStatus {
+    /// 候補の総数
+    total: usize,
+    /// 候補をまだ列挙中か (総数の後ろに `…` を付ける)
+    streaming: bool,
+    /// 除外していたもの (gitignore・隠しファイル) から出している候補か
+    fallback: bool,
+}
+
 /// ピッカーを 1 フレーム描画する。
 ///
 /// カーソルは開始行の桁0にある前提で、クエリ行＋候補を下方向に描き、
@@ -890,8 +966,7 @@ fn draw_picker(
     filtered: &[String],
     selected: usize,
     offset: &mut usize,
-    total: usize,
-    streaming: bool,
+    status: PickerStatus,
     kind: PickerKind,
 ) -> io::Result<()> {
     let (term_cols, term_rows) = terminal::size()?;
@@ -910,12 +985,17 @@ fn draw_picker(
 
     // 右端に「種別 マッチ数/総数」を表示。走査途中は総数の後ろに … を付ける。
     // 種別 (history/files/recent/dirstack) は今どのピッカーを開いているかの目印。
-    let label = kind.label();
+    // 除外していたもの (gitignore・隠しファイル) から出しているときは `+ignored` を付ける。
+    let label = if status.fallback {
+        format!("{}+ignored", kind.label())
+    } else {
+        kind.label().to_string()
+    };
     let count_str = format!(
         "{}/{}{}",
         filtered.len(),
-        total,
-        if streaming { "…" } else { "" }
+        status.total,
+        if status.streaming { "…" } else { "" }
     );
     // "種別" + 空白 + "n/m" 分の幅を右端に確保する。
     let status_width = (label.width() + 1 + count_str.width()) as u16;

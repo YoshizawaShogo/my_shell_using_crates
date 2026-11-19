@@ -357,18 +357,31 @@ impl CandidateProvider for FileProvider {
 /// `ignore` クレートにより .gitignore / 隠しファイルを自動除外し、
 /// 複数スレッドで同時走査するため素の readdir より大幅に速い。
 pub fn walk_files(root: &Path, max_depth: usize, emit: &mut dyn FnMut(String) -> bool) {
-    walk_parallel(root, max_depth, false, emit);
+    walk_parallel(root, max_depth, false, true, emit);
 }
 
 /// `walk_files` のディレクトリのみ版 (cd の Ctrl+T 補完用)。
 pub fn walk_dirs(root: &Path, max_depth: usize, emit: &mut dyn FnMut(String) -> bool) {
-    walk_parallel(root, max_depth, true, emit);
+    walk_parallel(root, max_depth, true, true, emit);
+}
+
+/// `walk_files` / `walk_dirs` から .gitignore・隠しファイルの除外を外した版。
+/// Ctrl+T で絞り込み結果が 0 件になったときのフォールバック候補に使う。
+/// `.git/` の中身は数が多く候補として役に立たないので、ここでも除外する。
+pub fn walk_unfiltered(
+    root: &Path,
+    max_depth: usize,
+    dirs_only: bool,
+    emit: &mut dyn FnMut(String) -> bool,
+) {
+    walk_parallel(root, max_depth, dirs_only, false, emit);
 }
 
 fn walk_parallel(
     root: &Path,
     max_depth: usize,
     dirs_only: bool,
+    respect_ignore: bool,
     emit: &mut dyn FnMut(String) -> bool,
 ) {
     use ignore::{WalkBuilder, WalkState};
@@ -422,19 +435,25 @@ fn walk_parallel(
                 });
             };
 
+        // .gitignore・隠しファイルを除外するか。除外しない場合も `.git/` の中は辿らない。
+        let builder = |min: Option<usize>, max: usize| {
+            let mut b = WalkBuilder::new(&root);
+            b.min_depth(min).max_depth(Some(max));
+            if !respect_ignore {
+                b.standard_filters(false)
+                    .filter_entry(|e| e.file_name() != ".git");
+            }
+            b.build_parallel()
+        };
+
         // Phase 1: 通常深さ (max_depth) で走査
-        let w1 = WalkBuilder::new(&root)
-            .max_depth(Some(max_depth))
-            .build_parallel();
+        let w1 = builder(None, max_depth);
         run_walker(w1, &tx, &sent);
 
         // Phase 2: 常により深く (max_depth+1 〜 max_depth*2) を追加走査する。
         // スコアリング側で浅い結果が上位になるよう調整してあるので、
         // Phase 2 の結果が Phase 1 結果を押しのけることはない。
-        let w2 = WalkBuilder::new(&root)
-            .min_depth(Some(max_depth + 1))
-            .max_depth(Some(max_depth * 2))
-            .build_parallel();
+        let w2 = builder(Some(max_depth + 1), max_depth * 2);
         run_walker(w2, &tx, &sent);
         // tx がここで drop → rx 側のチャネルが閉じる
     });
@@ -475,6 +494,53 @@ mod tests {
         assert_eq!(dir, PathBuf::from("/home/x/sub/"));
         assert_eq!(file, "fo");
         assert_eq!(disp, "sub/");
+    }
+
+    /// 通常の列挙は .gitignore 対象・隠しファイルを除外し、フォールバック用の列挙は
+    /// それらも含める (ただし `.git/` の中は辿らない)。
+    #[test]
+    fn unfiltered_walk_includes_ignored_and_hidden() {
+        let dir = std::env::temp_dir().join(format!("prov_walk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in [".git/objects", "build", "src"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for (f, body) in [
+            (".gitignore", "build/\n"),
+            (".env", ""),
+            (".git/objects/abc", ""),
+            ("build/out.bin", ""),
+            ("src/main.rs", ""),
+        ] {
+            std::fs::write(dir.join(f), body).unwrap();
+        }
+        let collect = |unfiltered: bool| {
+            let mut v = Vec::new();
+            let mut emit = |s: String| {
+                v.push(s);
+                true
+            };
+            if unfiltered {
+                walk_unfiltered(&dir, 5, false, &mut emit);
+            } else {
+                walk_files(&dir, 5, &mut emit);
+            }
+            v.sort();
+            v
+        };
+        assert_eq!(collect(false), vec!["./src/", "./src/main.rs"]);
+        assert_eq!(
+            collect(true),
+            vec![
+                "./.env",
+                "./.gitignore",
+                "./build/",
+                "./build/out.bin",
+                "./src/",
+                "./src/main.rs"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

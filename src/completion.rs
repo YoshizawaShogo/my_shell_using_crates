@@ -6,7 +6,7 @@
 use crate::history::History;
 use crate::provider::{
     CandidateProvider, CommandProvider, CompletionContext, EnvVarProvider, FileProvider,
-    HistoryProvider, PathProvider, walk_dirs, walk_files,
+    HistoryProvider, PathProvider, walk_dirs, walk_files, walk_unfiltered,
 };
 use crate::selector::{self, PickerKind, Selection};
 use std::path::Path;
@@ -140,6 +140,10 @@ pub fn fzf_files(
 ) -> std::io::Result<Selection> {
     let root = root.to_path_buf();
     let max_depth = FileProvider::default().max_depth;
+    // 絞り込みで 0 件になったら、除外していた gitignore 対象・隠しファイルも候補にする。
+    let fallback_root = root.clone();
+    let fallback: selector::Producer =
+        Box::new(move |emit| walk_unfiltered(&fallback_root, max_depth, dirs_only, emit));
     selector::run_fzf_streaming(
         move |emit| {
             if dirs_only {
@@ -148,6 +152,7 @@ pub fn fzf_files(
                 walk_files(&root, max_depth, emit)
             }
         },
+        Some(fallback),
         initial_query,
         PickerKind::Files,
     )
