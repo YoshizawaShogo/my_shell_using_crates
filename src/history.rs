@@ -11,7 +11,7 @@
 //! 旧形式 (`<unix_sec>\t<cmd>`) も起動時に読み込める。
 
 use std::collections::HashSet;
-use std::io::{self, BufRead, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const HISTORY_FILE: &str = "~/.my_shell_history";
@@ -41,6 +41,10 @@ impl History {
     /// コマンドをメモリに追加し、ファイルへ即時追記する。
     /// 同じコマンドが既にある場合は古い方を削除して末尾 (最新) へ移動する。
     pub fn add(&mut self, cmd: &str) {
+        self.add_to(cmd, &expand_tilde(HISTORY_FILE));
+    }
+
+    fn add_to(&mut self, cmd: &str, path: &Path) {
         let cmd = cmd.trim().to_string();
         if cmd.is_empty() {
             return;
@@ -58,38 +62,53 @@ impl History {
             let excess = self.entries.len() - MAX_ENTRIES;
             self.entries.drain(..excess);
         }
-        let path = expand_tilde(HISTORY_FILE);
+        // 既読位置 (file_offset) は進めない。前回の読み込み以降に他の端末が追記して
+        // いると、自分の行はその後ろに書かれるので「既読位置 + 自分の行の長さ」は行の
+        // 途中を指してしまい、次の reload で行の後半だけが 1 件の履歴として紛れ込む。
+        // 自分の行は次の reload で読み直され、dedup されて時系列どおりの位置に並ぶ。
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
         {
-            let line = format!("{}\n", escape(&cmd));
-            if file.write_all(line.as_bytes()).is_ok() {
-                self.file_offset += line.len() as u64;
-            }
+            let _ = file.write_all(format!("{}\n", escape(&cmd)).as_bytes());
         }
     }
 
     /// ファイルの差分を読み込み、他端末のコマンドをメモリへ取り込む。
     /// プロンプト再描画前に呼ぶ。ファイルが増えていなければ即時リターン。
     pub fn reload(&mut self) {
-        let path = expand_tilde(HISTORY_FILE);
-        let Ok(mut file) = std::fs::File::open(&path) else {
+        self.reload_from(&expand_tilde(HISTORY_FILE));
+    }
+
+    fn reload_from(&mut self, path: &Path) {
+        let Ok(mut file) = std::fs::File::open(path) else {
             return;
         };
         let Ok(meta) = file.metadata() else { return };
-        if meta.len() <= self.file_offset {
+        // ファイルが縮んでいたら (履歴の整理などで書き直された)、既読位置が行境界と
+        // ずれるので全体を読み直す。
+        if meta.len() < self.file_offset {
+            if let Ok((entries, offset)) = load_entries(path) {
+                self.entries = entries;
+                self.file_offset = offset;
+            }
+            return;
+        }
+        if meta.len() == self.file_offset {
             return;
         }
         if file.seek(SeekFrom::Start(self.file_offset)).is_err() {
             return;
         }
-        let new_cmds: Vec<String> = io::BufReader::new(&file)
-            .lines()
-            .filter_map(|l| l.ok().and_then(|s| parse_line(&s)))
-            .collect();
-        self.file_offset = meta.len();
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            return;
+        }
+        // 改行で終わっている行だけを取り込み、既読位置は最後の改行の直後まで進める。
+        // 他の端末が書いている途中の行は、続きが書かれてから次回読む。
+        let (new_cmds, consumed) = complete_lines(&bytes);
+        self.file_offset += consumed as u64;
         for cmd in new_cmds {
             self.entries.retain(|e| e != &cmd);
             self.entries.push(cmd);
@@ -128,12 +147,9 @@ impl History {
 // ─── ファイル読み込み ─────────────────────────────────────────────────────────
 
 fn load_entries(path: &Path) -> io::Result<(Vec<String>, u64)> {
-    let file = std::fs::File::open(path)?;
-    let file_size = file.metadata()?.len();
-    let cmds: Vec<String> = io::BufReader::new(file)
-        .lines()
-        .filter_map(|l| l.ok().and_then(|s| parse_line(&s)))
-        .collect();
+    let bytes = std::fs::read(path)?;
+    // 書きかけの最終行は読まず、既読位置もその手前にする (reload と同じ規則)。
+    let (cmds, consumed) = complete_lines(&bytes);
 
     // 重複を除去: 末尾 (新しい方) を優先して残す → MRU 順 (末尾が最新)
     let mut seen = HashSet::new();
@@ -149,7 +165,20 @@ fn load_entries(path: &Path) -> io::Result<(Vec<String>, u64)> {
         deduped.drain(..excess);
     }
 
-    Ok((deduped, file_size))
+    Ok((deduped, consumed as u64))
+}
+
+/// 改行で終わっている行だけをコマンドとして解析し、(コマンド, 消費したバイト数) を返す。
+/// 最後の改行より後ろ (書きかけの行) は読まず、消費したバイト数にも含めない。
+fn complete_lines(bytes: &[u8]) -> (Vec<String>, usize) {
+    let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') else {
+        return (Vec::new(), 0);
+    };
+    let cmds = bytes[..last_nl]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| parse_line(&String::from_utf8_lossy(line)))
+        .collect();
+    (cmds, last_nl + 1)
 }
 
 /// 1 行をコマンド文字列にパースする。
@@ -241,6 +270,76 @@ fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// テスト用の一時履歴ファイル (内容を書き込み済み) と、それを読み込んだ History。
+    fn temp_history(name: &str, content: &str) -> (PathBuf, History) {
+        let path = std::env::temp_dir().join(format!("hist_{}_{}", name, std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        let (entries, file_offset) = load_entries(&path).unwrap();
+        (
+            path.clone(),
+            History {
+                entries,
+                file_offset,
+            },
+        )
+    }
+
+    fn append(path: &Path, s: &str) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(s.as_bytes()).unwrap();
+    }
+
+    /// 前回の読み込み以降に他の端末が追記してから自分が追記しても、次の reload で
+    /// 行の後半だけが 1 件の履歴として紛れ込まない (既読位置がずれない)。
+    #[test]
+    fn reload_after_other_terminal_appended_has_no_fragments() {
+        let (path, mut h) = temp_history("other", "ls\n");
+        append(&path, "echo from-another-terminal\n");
+        h.add_to("/home/x/target/release/fm tui", &path);
+        h.reload_from(&path);
+        h.reload_from(&path);
+        assert_eq!(
+            h.entries,
+            vec![
+                "ls",
+                "echo from-another-terminal",
+                "/home/x/target/release/fm tui"
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 書きかけの行 (改行がまだ無い) は取り込まず、続きが書かれてから 1 件として読む。
+    #[test]
+    fn reload_waits_for_partial_line() {
+        let (path, mut h) = temp_history("partial", "ls\n");
+        append(&path, "/home/x/target/r");
+        h.reload_from(&path);
+        assert_eq!(h.entries, vec!["ls"]);
+        append(&path, "elease/fm tui\n");
+        h.reload_from(&path);
+        assert_eq!(h.entries, vec!["ls", "/home/x/target/release/fm tui"]);
+        // 起動時の読み込みも書きかけの最終行は読まない
+        append(&path, "half");
+        let (entries, offset) = load_entries(&path).unwrap();
+        assert_eq!(entries, vec!["ls", "/home/x/target/release/fm tui"]);
+        assert_eq!(
+            offset as usize,
+            std::fs::read(&path).unwrap().len() - "half".len()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ファイルが縮んだら (整理などで書き直された) 全体を読み直す。
+    #[test]
+    fn reload_rereads_when_file_shrinks() {
+        let (path, mut h) = temp_history("shrink", "ls\necho a\npwd\n");
+        std::fs::write(&path, "cd /tmp\n").unwrap();
+        h.reload_from(&path);
+        assert_eq!(h.entries, vec!["cd /tmp"]);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn escape_roundtrip() {
