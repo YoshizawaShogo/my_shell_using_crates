@@ -15,6 +15,9 @@ cargo run --release
 
 `Ctrl+D`（空行）または `exit` で終了する。
 
+起動オプション: `--help`（使い方）、`--version`（バージョンとライセンス名）、
+`--license`（このシェルと、組み込まれている依存クレートのライセンス全文）。
+
 貼り付けはブラケットペーストで 1 つのブロックとして受け取るため、複数行を貼っても
 途中の改行で即実行されない。2 行以上のときは中身を画面いっぱいまでプレビューして確認し
 （`Run 5 pasted lines?  [Enter: run / Esc: cancel]`）、`Enter` で改行を保ったまま
@@ -120,3 +123,21 @@ git の状態は `$MY_SHELL_GIT` で参照できる。詳しくは [MANUAL](MANU
 
 # 文書
 [Rustdoc](https://yoshizawashogo.github.io/my_shell_using_crates/my_shell_using_crates/index.html)
+
+# ライセンス
+
+[MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のどちらかを選べるデュアルライセンス
+（`MIT OR Apache-2.0`）。
+
+ビルド済みのバイナリを配っても受け取った人がライセンスを確認できるよう、`--license` で
+このシェル自身のライセンス全文と、組み込まれている依存クレートのライセンス表記
+（[`THIRD-PARTY-LICENSES.txt`](THIRD-PARTY-LICENSES.txt)）を表示する。
+
+依存クレートのライセンス表記は [cargo-about](https://github.com/EmbarkStudios/cargo-about) で
+生成している（設定は [`about.toml`](about.toml)、テンプレートは [`about.hbs`](about.hbs)）。
+依存を更新したら再生成してコミットする。古いままだと pre-push フックと CI が失敗する。
+
+```sh
+cargo install cargo-about --locked --features cli   # コマンド本体は cli 機能を有効にしたときだけ入る
+cargo about generate --offline --locked --fail -o THIRD-PARTY-LICENSES.txt about.hbs
+```

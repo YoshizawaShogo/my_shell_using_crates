@@ -25,9 +25,11 @@ jobs:
 
       - run: cargo install cargo-deny --locked
       - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-about --locked --features cli
 
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
       - run: cargo deny check
       - run: cargo audit
+      - run: scripts/check-third-party-licenses.sh

@@ -1,0 +1,19 @@
+THIRD-PARTY LICENSES
+====================
+
+This program includes the following third-party crates. Their licenses and
+copyright notices are reproduced below.
+
+{{#each licenses}}
+================================================================================
+{{name}} ({{id}})
+
+Used by:
+{{#each used_by}}
+  - {{crate.name}} {{crate.version}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+
+{{/each}}

@@ -1,0 +1,23 @@
+# cargo-about の設定: 依存クレートのライセンス表記 (THIRD-PARTY-LICENSES.txt) を生成する。
+# `--license` で表示するため、ビルド済みバイナリを配るときも表記が一緒に届く。
+#
+# 再生成 (依存を更新したら実行してコミットする。pre-push と CI で古くなっていないか確認する):
+#   cargo about generate --offline --locked --fail -o THIRD-PARTY-LICENSES.txt about.hbs
+# cargo-about のインストール (コマンド本体は cli 機能を有効にしたときだけ入る):
+#   cargo install cargo-about --locked --features cli
+
+# 受け入れるライセンス (deny.toml の許可リストと揃える)。`A OR B` の表記では先に書いた
+# ものを選ぶので、短い MIT を先頭に置く。
+accepted = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0"]
+
+# このシェルは Unix 向け。Windows 専用のクレートなど、使わないものを表記に含めない。
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+# 実行ファイルに入らない開発用・ビルド用の依存は含めない。
+ignore-dev-dependencies = true
+ignore-build-dependencies = true

@@ -1,4 +1,5 @@
 mod builtin;
+mod cli;
 mod completion;
 mod editor;
 mod events;
@@ -479,6 +480,10 @@ impl Shell {
 // ─── エントリポイント ─────────────────────────────────────────────────────────
 
 fn main() -> io::Result<()> {
+    // --help / --version / --license は表示して終了する (端末を raw mode にする前に処理する)。
+    if let Some(code) = cli::handle_args() {
+        std::process::exit(code);
+    }
     // glibc の malloc arena を1個に固定して VSZ 肥大を防ぐ。
     // このシェルは実質シングルスレッドで arena 分割の利点が無く、補完時に
     // 一時生成する短命スレッド (Ctrl+T のストリーミング列挙) が arena を量産して
