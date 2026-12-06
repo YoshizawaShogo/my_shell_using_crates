@@ -21,3 +21,7 @@ targets = [
 # 実行ファイルに入らない開発用・ビルド用の依存は含めない。
 ignore-dev-dependencies = true
 ignore-build-dependencies = true
+
+# 公開しないクレート (Cargo.toml で publish = false) を除く。このシェル自身を「第三者」の
+# 依存として載せないため (自分のライセンスは --license の冒頭に別途出している)。
+private = { ignore = true }

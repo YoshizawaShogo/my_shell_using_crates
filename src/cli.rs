@@ -154,6 +154,9 @@ mod tests {
         assert!(out.contains("Apache License\n                           Version 2.0"));
         assert!(out.contains("THIRD-PARTY LICENSES"));
         assert!(out.contains("  - crossterm "));
+        // このシェル自身は第三者の依存として載せない (about.toml の private.ignore)
+        let third_party = &out[out.find("THIRD-PARTY LICENSES").unwrap()..];
+        assert!(!third_party.contains(&format!("  - {NAME} ")));
     }
 
     #[test]

@@ -3,6 +3,9 @@ name = "my_shell_using_crates"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+# crates.io には公開しない。about.toml の private.ignore と組み合わせて、このクレート自身を
+# 依存クレートのライセンス表記 (THIRD-PARTY-LICENSES.txt) に載せないためにも使う。
+publish = false
 
 [dependencies]
 crossterm = "0.29"
