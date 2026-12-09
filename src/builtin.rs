@@ -48,6 +48,8 @@ pub struct ShellContext {
     /// exit ビルトインが要求した終了ステータス (None = 終了要求なし)。
     /// main.rs のイベントループが拾ってシェルを終了させる。
     pub exit_status: Option<i32>,
+    /// `copy` が使う X11 クリップボード。最初のコピーで接続する (None = 未接続)。
+    pub clipboard: Option<crate::clipboard::X11Clipboard>,
 }
 
 impl Default for ShellContext {
@@ -62,6 +64,7 @@ impl Default for ShellContext {
             last_status: 0,
             jobs: Vec::new(),
             exit_status: None,
+            clipboard: None,
         }
     }
 }
@@ -230,6 +233,7 @@ const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("jobs", jobs),
     ("refresh", refresh),
     ("rep", rep),
+    ("copy", copy),
     ("exit", exit),
 ];
 
@@ -303,8 +307,8 @@ fn change_dir(target: &Path, ctx: &mut ShellContext) -> io::Result<()> {
     std::env::set_current_dir(target)?;
 
     // SAFETY: ビルトインはメインスレッドからのみ実行される。Ctrl+T 列挙で一時的に
-    // spawn されるワーカースレッドは getenv/setenv を一切呼ばないため、environ への
-    // 並行アクセスは発生しない。
+    // spawn されるワーカースレッドと X11 クリップボードの応答スレッドは getenv/setenv を
+    // 一切呼ばないため、environ への並行アクセスは発生しない。
     //
     // PWD を実際のカレントへ更新する。これで `$PWD` (ビルトインは env::var、外部
     // コマンドは sh 経由で参照) が移動後も正しい値になる。target は相対の場合が
@@ -932,8 +936,8 @@ fn set(args: &[&str], _ctx: &mut ShellContext) -> io::Result<()> {
         // 他のシェルの set の書き方。黙って変な環境変数を作らないようエラーにする。
         &[var, val] if is_env_name(var) => {
             // SAFETY: ビルトインはメインスレッドからのみ実行される。Ctrl+T 列挙で一時的に
-            // spawn されるワーカースレッドは getenv/setenv を一切呼ばないため、environ への
-            // 並行アクセスは発生しない。
+            // spawn されるワーカースレッドと X11 クリップボードの応答スレッドは getenv/setenv
+            // を一切呼ばないため、environ への並行アクセスは発生しない。
             unsafe { std::env::set_var(var, val) };
             Ok(())
         }
@@ -1052,6 +1056,14 @@ pub fn rep_line(line: &str, ctx: &mut ShellContext) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// ─── copy ─────────────────────────────────────────────────────────────────────
+
+/// 登録テーブル用の入口。rep と同じく、通常は `execute_command` が生の行のまま
+/// [`crate::exec::copy_line`] を直接呼ぶ。
+fn copy(args: &[&str], ctx: &mut ShellContext) -> io::Result<()> {
+    crate::exec::copy_line(&shell_words::join(args), ctx)
 }
 
 /// シェルを終了する。`exit [status]`、引数なしは直前コマンドのステータスを引き継ぐ。

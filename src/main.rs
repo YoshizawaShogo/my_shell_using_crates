@@ -1,5 +1,6 @@
 mod builtin;
 mod cli;
+mod clipboard;
 mod completion;
 mod editor;
 mod events;
@@ -84,8 +85,9 @@ impl Shell {
     /// 実行後にだけ呼ぶ。
     fn refresh_prompt(&mut self) {
         let git = fetch_git_info();
-        // SAFETY: メインスレッドからのみ呼ぶ。Ctrl+T 列挙のワーカースレッドは
-        // getenv/setenv を呼ばないので environ への並行アクセスは発生しない。
+        // SAFETY: メインスレッドからのみ呼ぶ。Ctrl+T 列挙のワーカースレッドと X11
+        // クリップボードの応答スレッドは getenv/setenv を呼ばないので、environ への並行
+        // アクセスは発生しない。
         unsafe { std::env::set_var("MY_SHELL_GIT", git.as_deref().unwrap_or("")) };
         self.prompt = prompt::build(git.as_deref(), self.ctx.last_status);
     }

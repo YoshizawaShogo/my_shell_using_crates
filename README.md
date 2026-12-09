@@ -87,6 +87,7 @@ cargo run --release
 | `cd [DIR]` | ディレクトリ移動。引数なしで `$HOME`、`cd -` で `$OLDPWD`。ファイルを渡すとその親へ移動。移動元はスタックに積み、`Ctrl+P` で選んで戻れる。`cd x && make` のように他のコマンドとつなげると行ごと bash で実行し、終了後のカレントへ移動 |
 | `groot` | 現在の git リポジトリ（worktree）のルートへ移動。リポジトリ外ならエラー |
 | `rep N CMD` | `CMD` を `N` 回繰り返し実行。`CMD` は分割・展開せず毎回そのまま実行（クォート・パイプ・`$VAR` 可）。Ctrl+C で打ち切り |
+| `copy [CMD]` | X11 のクリップボードへコピー。引数なしは `Ctrl+G` の先頭（直近に引数で使った実在パスの絶対パス）、`copy CMD` または `CMD \| copy` は `CMD` の出力を表示しつつ末尾の改行を除いてコピー（`copy readlink -f foo`、`echo hello \| copy`） |
 | `abbr FROM TO` | 略語を定義（Space／実行時に展開、fish 風の視覚展開） |
 | `alias FROM TO` | エイリアスを定義（実行時に先頭トークンを展開） |
 | `set VAR VAL` / `setenv VAR VAL` | 環境変数を設定（`set -x VAR VAL` や `set VAR = VAL` など他シェルの書き方はエラー） |

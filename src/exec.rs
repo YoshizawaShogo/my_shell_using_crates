@@ -35,6 +35,17 @@ pub fn execute_command(cmd: &str, ctx: &mut ShellContext, interactive: bool) -> 
         return run_script(trimmed, ctx);
     }
 
+    // 行末の `| copy` は前置きの `copy CMD` と同じ扱いにする (`echo hello | copy`)。
+    // bash は copy を知らないので、行を bash に渡す前にここで書き換える。
+    let piped_copy: String;
+    let trimmed = match strip_pipe_to_copy(trimmed) {
+        Some(cmd) => {
+            piped_copy = format!("copy {}", cmd);
+            piped_copy.as_str()
+        }
+        None => trimmed,
+    };
+
     // ドット列を親ディレクトリへの遡上パスに展開する (独自仕様: ドット 1 個 = 1 段上)。
     // コマンド位置 (行全体がドット、末尾 `/` は許容) → `cd <path>`
     //   例: `.` → `cd ..`、`..` → `cd ../..`、`...` `.../` → `cd ../../..`
@@ -90,6 +101,16 @@ pub fn execute_command(cmd: &str, ctx: &mut ShellContext, interactive: bool) -> 
         if let Err(e) = crate::builtin::rep_line(args_str, ctx) {
             ctx.last_status = 1;
             execute!(stdout(), Print(format!("rep: {}\r\n", e)))?;
+        }
+        return Ok(());
+    }
+
+    // copy も後続コマンドを生の文字列のまま bash に渡す (`copy cmd | sort` の `|` まで
+    // 含めて 1 つのコマンドとして出力を取る)。
+    if name == "copy" {
+        if let Err(e) = copy_line(args_str, ctx) {
+            ctx.last_status = 1;
+            execute!(stdout(), Print(format!("copy: {}\r\n", e)))?;
         }
         return Ok(());
     }
@@ -159,10 +180,15 @@ fn run_script(script: &str, ctx: &mut ShellContext) -> io::Result<()> {
 }
 
 /// 外部コマンドの最終カレントを受け取る一時ファイルのパスを、実行 1 回ごとに払い出す。
-/// 置き場所はユーザー専用の `$XDG_RUNTIME_DIR` (無ければ一時ディレクトリ)。
 /// 実行ごとに別名にするのは、バックグラウンドへ回したジョブが後から書き込んでも、
 /// 別のコマンドの結果と取り違えないため。
 fn new_cwd_file() -> PathBuf {
+    new_runtime_file("my_shell_cwd")
+}
+
+/// 子の bash とやり取りする一時ファイルのパスを `<prefix>.<pid>.<連番>` で払い出す。
+/// 置き場所はユーザー専用の `$XDG_RUNTIME_DIR` (無ければ一時ディレクトリ)。
+fn new_runtime_file(prefix: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -170,12 +196,158 @@ fn new_cwd_file() -> PathBuf {
         .filter(|d| d.is_dir())
         .unwrap_or_else(std::env::temp_dir);
     let path = dir.join(format!(
-        "my_shell_cwd.{}.{}",
+        "{}.{}.{}",
+        prefix,
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_file(&path);
     path
+}
+
+// ─── copy ─────────────────────────────────────────────────────────────────────
+
+/// `copy`: X11 のクリップボードへコピーする。コピーは明示的に打ったときだけ起きる。
+///
+/// - `copy` (引数なし): Ctrl+G の先頭 (コマンド引数から最後に記録した実在パス。
+///   シンボリックリンク解決済みの絶対パス) をコピーする。`readlink -f foo` の直後なら
+///   その結果と同じパスになる。
+/// - `copy <cmd>`: `<cmd>` を実行し、標準出力を画面に流しつつ、末尾の改行を除いて
+///   コピーする。`<cmd>` は生の文字列のまま bash に渡すので、パイプ・クォート・alias も
+///   そのまま使える。先頭の語の abbr だけはここで展開する。標準エラー出力はコピーしない。
+pub fn copy_line(args_str: &str, ctx: &mut ShellContext) -> io::Result<()> {
+    let args_str = args_str.trim();
+    if args_str.is_empty() {
+        crate::builtin::reload_recent_paths(ctx);
+        let Some(first) = ctx.recent_paths.first() else {
+            return Err(io::Error::other(
+                "no recorded paths yet (Ctrl+G is empty); usage: copy [cmd]",
+            ));
+        };
+        let text = first.path.to_string_lossy().into_owned();
+        set_clipboard(&text, ctx)?;
+        ctx.last_status = 0;
+        return print_copied(&format!("copied {}", text));
+    }
+
+    let (first, rest) = split_first_word(args_str);
+    let cmd = match ctx.abbrs.get(first) {
+        Some(expansion) if rest.is_empty() => expansion.clone(),
+        Some(expansion) => format!("{} {}", expansion, rest),
+        None => args_str.to_string(),
+    };
+    let out_file = new_runtime_file("my_shell_copy");
+    let sh_cmd = capture_command(
+        &build_alias_prelude(&ctx.aliases),
+        ctx.last_status,
+        &cmd,
+        &out_file,
+    );
+    let cwd_file = new_cwd_file();
+    let mut command = bash_command(&sh_cmd, &cwd_file);
+    let label = format!("copy {}", cmd);
+    crate::job::run_foreground(&mut command, &label, cwd_file.clone(), ctx)?;
+    let output = std::fs::read(&out_file);
+    let _ = std::fs::remove_file(&out_file);
+    // Ctrl+Z で止めたら、まだ出力が揃っていないのでコピーしない (fg で再開しても同じ)。
+    if ctx.jobs.iter().any(|j| j.cwd_file == cwd_file) {
+        return print_copied("stopped; nothing copied");
+    }
+    note_if_non_bash(&cmd, ctx)?;
+    // Ctrl+C などシグナルで終わったものは途中までの出力なのでコピーしない。
+    if ctx.last_status >= 128 {
+        return print_copied("interrupted; nothing copied");
+    }
+    let text = String::from_utf8_lossy(&output.unwrap_or_default()).into_owned();
+    let text = text.trim_end_matches(['\n', '\r']);
+    if text.is_empty() {
+        return print_copied("no output; nothing copied");
+    }
+    // コピーの失敗はコマンドの失敗ではないが、気づけるよう終了ステータスも 1 にする。
+    if let Err(e) = set_clipboard(text, ctx) {
+        ctx.last_status = 1;
+        return Err(e);
+    }
+    let lines = text.lines().count();
+    print_copied(&format!(
+        "copied {} line{} ({} bytes)",
+        lines,
+        if lines == 1 { "" } else { "s" },
+        text.len()
+    ))
+}
+
+/// 行が `CMD | copy` で終わっていれば `CMD` を返す。
+///
+/// 見るのは引用符の外の、行末の `|` (`||` と `>|` を除く) とそれに続く語 `copy` だけ。
+/// `copy` の後ろに引数があるもの、`CMD` が空のものは対象外 (そのまま bash に渡す)。
+fn strip_pipe_to_copy(line: &str) -> Option<&str> {
+    // mask_quoted は 1 文字を 1 文字に置き換えるので、文字単位の位置は元の行と一致する。
+    let masked: Vec<char> = mask_quoted(line).chars().collect();
+    let mut end = masked.len();
+    while end > 0 && masked[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    let word = ['c', 'o', 'p', 'y'];
+    if end < word.len() || masked[end - word.len()..end] != word {
+        return None;
+    }
+    let mut i = end - word.len();
+    while i > 0 && masked[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || masked[i - 1] != '|' {
+        return None;
+    }
+    let pipe = i - 1;
+    if pipe > 0 && matches!(masked[pipe - 1], '|' | '>') {
+        return None;
+    }
+    let byte = line.char_indices().nth(pipe)?.0;
+    let cmd = line[..byte].trim_end();
+    (!cmd.is_empty()).then_some(cmd)
+}
+
+/// `copy <cmd>` 用の bash スクリプト: `<cmd>` の標準出力を `tee` で画面とファイルへ分け、
+/// 終了ステータスは `tee` ではなく `<cmd>` のものを返す。
+///
+/// `(exit N)` はグループの中に置いて `$?` を `<cmd>` へ引き継ぐ。`}` の前の改行は、
+/// `<cmd>` が `# コメント` や `&` で終わっても閉じ括弧を壊さないため。`tee` は
+/// `command` 経由で呼び、ユーザーの alias (`tee` を別物にしている場合) に化けさせない。
+/// グループはパイプラインの中 (サブシェル) で動くので、`<cmd>` 内の `cd` は持ち帰らない
+/// (bash で `cd x | tee` しても移動しないのと同じ)。
+fn capture_command(prelude: &str, last_status: i32, cmd: &str, out_file: &Path) -> String {
+    format!(
+        "{}{{ (exit {}); {}\n}} | command tee -- {}\nexit \"${{PIPESTATUS[0]}}\"",
+        prelude,
+        last_status,
+        cmd,
+        sh_single_quote(&out_file.to_string_lossy())
+    )
+}
+
+/// クリップボードへ `text` を置く。X サーバーへは最初のコピーのときに接続し、以後は
+/// その接続 (と応答用スレッド) を使い続ける。
+fn set_clipboard(text: &str, ctx: &mut ShellContext) -> io::Result<()> {
+    if ctx.clipboard.is_none() {
+        ctx.clipboard = crate::clipboard::X11Clipboard::spawn();
+    }
+    let Some(clipboard) = &ctx.clipboard else {
+        return Err(io::Error::other(
+            "no X server to copy to (DISPLAY unset or connection refused)",
+        ));
+    };
+    clipboard.set(text).map_err(io::Error::other)
+}
+
+/// copy の結果を `↳ exit N` と同じ体裁 (控えめな色) で 1 行出す。
+fn print_copied(msg: &str) -> io::Result<()> {
+    execute!(
+        stdout(),
+        SetForegroundColor(Color::DarkGrey),
+        Print(format!("↳ {}\r\n", msg)),
+        ResetColor
+    )
 }
 
 /// 実行行の先頭に「bash の終了時 (EXIT trap) に `$PWD` を `cwd_file` へ書く」処理を足す。
@@ -638,6 +810,63 @@ fn split_builtin_args(s: &str, last_status: i32) -> Result<Vec<String>, String> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strip_pipe_to_copy_takes_only_a_trailing_bare_copy() {
+        use super::strip_pipe_to_copy as s;
+        assert_eq!(s("echo hello | copy"), Some("echo hello"));
+        assert_eq!(s("echo hello|copy  "), Some("echo hello"));
+        assert_eq!(s("ls | grep 'é' | copy"), Some("ls | grep 'é'"));
+        assert_eq!(s("git log 2>&1 | copy"), Some("git log 2>&1"));
+        // 引数付き・語の一部・引用符の中・エスケープ・|| と >| は対象外
+        assert_eq!(s("echo hello | copy x"), None);
+        assert_eq!(s("echo hello | xcopy"), None);
+        assert_eq!(s("echo 'a | copy'"), None);
+        assert_eq!(s("echo a \\| copy"), None);
+        assert_eq!(s("false || copy"), None);
+        assert_eq!(s("echo a >| copy"), None);
+        assert_eq!(s("| copy"), None);
+        assert_eq!(s("copy"), None);
+    }
+
+    #[test]
+    fn capture_command_keeps_the_command_status_and_tees_to_the_file() {
+        let script = super::capture_command(
+            "PRELUDE\n",
+            3,
+            "ls | sort # note",
+            std::path::Path::new("/run/x'y"),
+        );
+        assert_eq!(
+            script,
+            "PRELUDE\n{ (exit 3); ls | sort # note\n} | command tee -- '/run/x'\\''y'\nexit \"${PIPESTATUS[0]}\""
+        );
+    }
+
+    /// 生成したスクリプトを本物の bash で動かし、出力がファイルに残ることと、終了
+    /// ステータス・`$?` の引き継ぎを確かめる。
+    #[test]
+    fn capture_command_runs_in_bash() {
+        let dir = std::env::temp_dir().join(format!("my_shell_copy_test.{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        let script = super::capture_command(
+            "shopt -s expand_aliases\nalias tee=false\n",
+            7,
+            "echo \"prev=$?\"; printf 'a\\nb\\n'; exit 4",
+            &out,
+        );
+        let result = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        let captured = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result.status.code(), Some(4));
+        assert_eq!(String::from_utf8_lossy(&result.stdout), "prev=7\na\nb\n");
+        assert_eq!(captured, "prev=7\na\nb\n");
+    }
+
     use super::*;
 
     #[test]
