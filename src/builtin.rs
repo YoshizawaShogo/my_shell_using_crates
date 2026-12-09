@@ -237,6 +237,28 @@ const BUILTINS: &[(&str, BuiltinFn)] = &[
     ("exit", exit),
 ];
 
+/// bash にも同名のコマンドがあるビルトイン。独自の書き方に当てはまらなければ bash の
+/// 書き方とみなす ([`defers_to_bash`])。人から渡された bash のコマンドを貼ったときに
+/// エラーにしないため。
+pub fn shares_bash_name(name: &str) -> bool {
+    matches!(name, "set" | "type" | "alias")
+}
+
+/// このビルトイン呼び出しを本体ではなく bash に任せるか。`args` は展開済みの引数。
+///
+/// - `set`: 独自の書き方は `set VAR VALUE` だけ。`set -e`・`set -- a b`・引数なしは bash。
+/// - `type`: オプション付き (`type -a ls`) は bash。
+/// - `alias`: 引数なし・オプション付き (`alias -p`) は bash (定義済みの alias は前置して
+///   渡すので bash が一覧を出せる)。`alias ll='ls -l'` は本体の alias が受け付ける。
+pub fn defers_to_bash(name: &str, args: &[String]) -> bool {
+    match name {
+        "set" => !(args.len() == 2 && is_env_name(&args[0])),
+        "type" => args.iter().any(|a| a.starts_with('-')),
+        "alias" => args.first().is_none_or(|a| a.starts_with('-')),
+        _ => false,
+    }
+}
+
 /// 名前に対応するビルトイン実装を返す。
 pub fn find_builtin(name: &str) -> Option<BuiltinFn> {
     BUILTINS.iter().find(|&&(n, _)| n == name).map(|&(_, f)| f)
@@ -278,10 +300,12 @@ fn cd(args: &[&str], ctx: &mut ShellContext) -> io::Result<()> {
 /// 持ち帰るため。ファイルが無い (コマンドが `exit` / シグナルで終わった) か、
 /// 同じディレクトリなら何もしない。読んだファイルは消す。
 pub(crate) fn adopt_child_cwd(cwd_file: &Path, ctx: &mut ShellContext) {
-    let Ok(dir) = std::fs::read_to_string(cwd_file) else {
+    let Ok(report) = std::fs::read_to_string(cwd_file) else {
         return;
     };
     let _ = std::fs::remove_file(cwd_file);
+    // `PWD\0OLDPWD` (exec.rs の with_cwd_report が書く)。
+    let (dir, oldpwd) = report.split_once('\0').unwrap_or((&report, ""));
     if dir.is_empty() {
         return;
     }
@@ -295,6 +319,12 @@ pub(crate) fn adopt_child_cwd(cwd_file: &Path, ctx: &mut ShellContext) {
     if !same {
         // 終了までに消されたディレクトリ等へは移れないが、その場合は今の場所に留まる。
         let _ = change_dir(&target, ctx);
+    }
+    // bash の最終的な OLDPWD に合わせる (`cd a && cd b` なら a。change_dir が入れた
+    // 「実行前の場所」ではなく)。bash 内で cd しなければ引き継いだ値のままなので変わらない。
+    if !oldpwd.is_empty() {
+        // SAFETY: メインスレッドからのみ呼ぶ (change_dir の SAFETY と同じ)。
+        unsafe { std::env::set_var("OLDPWD", oldpwd) };
     }
 }
 
@@ -688,6 +718,30 @@ fn abbr(args: &[&str], ctx: &mut ShellContext) -> io::Result<()> {
 // ─── alias ────────────────────────────────────────────────────────────────────
 
 fn alias(args: &[&str], ctx: &mut ShellContext) -> io::Result<()> {
+    // bash の書き方 `alias ll='ls -l' la='ls -a'` (引用符は展開済みで `ll=ls -l`)。
+    // `=` の無い引数は bash と同じく現在の定義を表示する。
+    if args.first().is_some_and(|a| a.contains('=')) {
+        let mut missing = Vec::new();
+        for &arg in args {
+            match arg.split_once('=') {
+                Some((from, to)) if !from.is_empty() => {
+                    ctx.aliases.insert(from.to_string(), to.to_string());
+                }
+                Some(_) => missing.push(arg),
+                None => match ctx.aliases.get(arg) {
+                    Some(to) => execute!(stdout(), Print(format!("{} = {}\r\n", arg, to)))?,
+                    None => missing.push(arg),
+                },
+            }
+        }
+        return match missing.is_empty() {
+            true => Ok(()),
+            false => Err(io::Error::other(format!(
+                "not found: {}",
+                missing.join(" ")
+            ))),
+        };
+    }
     match (args.first(), args.get(1)) {
         (Some(&from), Some(&to)) => {
             ctx.aliases.insert(from.to_string(), to.to_string());
@@ -932,8 +986,6 @@ fn type_info(args: &[&str], ctx: &mut ShellContext) -> io::Result<()> {
 
 fn set(args: &[&str], _ctx: &mut ShellContext) -> io::Result<()> {
     match args {
-        // 変数名が識別子でない (`set -gx PATH foo`) か、引数の数が違う (`set x = 1`) ものは
-        // 他のシェルの set の書き方。黙って変な環境変数を作らないようエラーにする。
         &[var, val] if is_env_name(var) => {
             // SAFETY: ビルトインはメインスレッドからのみ実行される。Ctrl+T 列挙で一時的に
             // spawn されるワーカースレッドと X11 クリップボードの応答スレッドは getenv/setenv
@@ -941,9 +993,12 @@ fn set(args: &[&str], _ctx: &mut ShellContext) -> io::Result<()> {
             unsafe { std::env::set_var(var, val) };
             Ok(())
         }
+        // set の他の書き方は defers_to_bash で bash に回るので、ここへ来るのは setenv だけ。
+        // 変数名が識別子でない (`setenv -x PATH foo`) か、引数の数が違う (`setenv x = 1`)
+        // ものは他のシェルの書き方。黙って変な環境変数を作らないようエラーにする。
         _ => Err(io::Error::other(
-            "usage: set VAR VALUE (other shells' set syntax such as `set -x VAR VAL` \
-             or `set VAR = VAL` is not supported)",
+            "usage: setenv VAR VALUE (other shells' syntax such as `setenv -x VAR VAL` \
+             or `setenv VAR = VAL` is not supported)",
         )),
     }
 }
@@ -1096,6 +1151,47 @@ fn exit(args: &[&str], ctx: &mut ShellContext) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_syntax_of_set_type_alias_is_left_to_bash() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // set: 独自の書き方は `set VAR VALUE` だけ
+        assert!(!defers_to_bash("set", &a(&["FOO", "1"])));
+        assert!(defers_to_bash("set", &a(&["-euo", "pipefail"])));
+        assert!(defers_to_bash("set", &a(&["--", "a", "b"])));
+        assert!(defers_to_bash("set", &a(&[])));
+        // type: オプション付きだけ bash
+        assert!(!defers_to_bash("type", &a(&["ls"])));
+        assert!(!defers_to_bash("type", &a(&[])));
+        assert!(defers_to_bash("type", &a(&["-a", "ls"])));
+        // alias: 引数なし・オプション付きは bash、`ll=ls -l` は本体
+        assert!(defers_to_bash("alias", &a(&[])));
+        assert!(defers_to_bash("alias", &a(&["-p"])));
+        assert!(!defers_to_bash("alias", &a(&["ll=ls -l"])));
+        assert!(!defers_to_bash("alias", &a(&["ll", "ls -l"])));
+        // setenv は bash に無いので常に本体
+        assert!(!defers_to_bash("setenv", &a(&["-x", "A", "B"])));
+    }
+
+    #[test]
+    fn alias_accepts_bash_assignment_syntax() {
+        let mut ctx = ShellContext {
+            recent_paths: Vec::new(),
+            ..ShellContext::default()
+        };
+        alias(&["ll=ls -l", "la=ls -A"], &mut ctx).unwrap();
+        assert_eq!(ctx.aliases.get("ll").map(String::as_str), Some("ls -l"));
+        assert_eq!(ctx.aliases.get("la").map(String::as_str), Some("ls -A"));
+        // 値に `=` を含んでもよい (最初の `=` で分ける)
+        alias(&["e=env A=1"], &mut ctx).unwrap();
+        assert_eq!(ctx.aliases.get("e").map(String::as_str), Some("env A=1"));
+        // 名前の無い代入と未定義の名前はエラー
+        assert!(alias(&["=x"], &mut ctx).is_err());
+        assert!(alias(&["a=b", "nosuch"], &mut ctx).is_err());
+        // 独自の書き方もそのまま
+        alias(&["g", "git"], &mut ctx).unwrap();
+        assert_eq!(ctx.aliases.get("g").map(String::as_str), Some("git"));
+    }
 
     #[test]
     fn recent_line_roundtrip() {

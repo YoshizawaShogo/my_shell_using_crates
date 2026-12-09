@@ -46,20 +46,16 @@ pub fn execute_command(cmd: &str, ctx: &mut ShellContext, interactive: bool) -> 
         None => trimmed,
     };
 
-    // ドット列を親ディレクトリへの遡上パスに展開する (独自仕様: ドット 1 個 = 1 段上)。
-    // コマンド位置 (行全体がドット、末尾 `/` は許容) → `cd <path>`
+    // 行全体がドット列なら親ディレクトリへ上がる cd に変える (独自仕様: ドット 1 個 = 1 段上)。
     //   例: `.` → `cd ..`、`..` → `cd ../..`、`...` `.../` → `cd ../../..`
-    // 引数位置 (ls ... / cd .../src 等) → 3 個以上のドット列だけを展開して渡す。
-    //   `.` `..` は引数では標準の意味のまま (`git add .` / `cd ..` を壊さない)。
+    // 引数の中のドット列は展開しない (bash に無い書き換えで、貼り付けたコマンドの
+    // `echo Loading ...` などを変えてしまうため)。
     let dot_expanded: String;
     // 行全体がドット列か判定するとき、末尾の `/` (`.../` の見た目) は無視する。
     let dot_core = trimmed.strip_suffix('/').unwrap_or(trimmed);
     let trimmed = if !dot_core.is_empty() && dot_core.bytes().all(|b| b == b'.') {
         let levels = dot_core.len();
         dot_expanded = format!("cd {}", vec![".."; levels].join("/"));
-        dot_expanded.as_str()
-    } else if let Some(s) = expand_dot_args(trimmed) {
-        dot_expanded = s;
         dot_expanded.as_str()
     } else {
         trimmed
@@ -118,8 +114,14 @@ pub fn execute_command(cmd: &str, ctx: &mut ShellContext, interactive: bool) -> 
     // `cd x && make` のように制御演算子でつながった行をビルトインに渡すと、2 つ目以降が
     // 黙って捨てられる。cd は行ごと bash の cd で実行し、終了後に最終カレントを持ち帰る
     // (下の外部コマンド経路)。他の独自ビルトインは bash が知らないので明示的にエラーにする。
+    // set / type / alias は bash にも同名のコマンドがあるので、つながった行は bash の
+    // 書き方とみなして行ごと bash に渡す (`set -euo pipefail; ./run` などの貼り付け)。
     let chained = has_control_operator(args_str);
-    if chained && name != "cd" && find_builtin(name).is_some() {
+    if chained
+        && name != "cd"
+        && !crate::builtin::shares_bash_name(name)
+        && find_builtin(name).is_some()
+    {
         ctx.last_status = 1;
         execute!(
             stdout(),
@@ -141,13 +143,17 @@ pub fn execute_command(cmd: &str, ctx: &mut ShellContext, interactive: bool) -> 
                 return Ok(());
             }
         };
-        let str_args: Vec<&str> = expanded.iter().map(|s| s.as_str()).collect();
-        let status = builtin(&str_args, ctx);
-        ctx.last_status = if status.is_ok() { 0 } else { 1 };
-        if let Err(e) = status {
-            execute!(stdout(), Print(format!("{}: {}\r\n", name, e)))?;
+        // 独自の書き方に当てはまらない set / type / alias (`set -e`・`type -a ls` 等) は
+        // bash の書き方なので、下の外部コマンド経路で bash に任せる。
+        if !crate::builtin::defers_to_bash(name, &expanded) {
+            let str_args: Vec<&str> = expanded.iter().map(|s| s.as_str()).collect();
+            let status = builtin(&str_args, ctx);
+            ctx.last_status = if status.is_ok() { 0 } else { 1 };
+            if let Err(e) = status {
+                execute!(stdout(), Print(format!("{}: {}\r\n", name, e)))?;
+            }
+            return Ok(());
         }
-        return Ok(());
     }
 
     // 外部コマンド: alias 定義を前置し、行 (abbr 展開済み) はそのまま bash に渡す。
@@ -350,15 +356,17 @@ fn print_copied(msg: &str) -> io::Result<()> {
     )
 }
 
-/// 実行行の先頭に「bash の終了時 (EXIT trap) に `$PWD` を `cwd_file` へ書く」処理を足す。
-/// bash の `cd` (チェーン・貼り付けたスクリプト・`pushd` 等) の結果をシェル本体へ持ち帰るため。
+/// 実行行の先頭に「bash の終了時 (EXIT trap) に `$PWD` と `$OLDPWD` を NUL 区切りで
+/// `cwd_file` へ書く」処理を足す。bash の `cd` (チェーン・貼り付けたスクリプト・`pushd` 等)
+/// の結果をシェル本体へ持ち帰るため。`OLDPWD` も持ち帰るのは、`cd a && cd b` の後の
+/// `cd -` を bash と同じ `a` へ戻すため。
 /// EXIT trap なので、正常終了・`exit`・Ctrl+C のいずれでも書かれ、終了ステータスも変えない。
 /// 関数を alias 定義より前に置くのは、ユーザーの alias (`printf` 等) に化けないようにするため。
 /// `exec` で置き換わった場合や、スクリプトが自前の EXIT trap で上書きした場合は書かれず、
 /// カレントは持ち帰らない。
 fn with_cwd_report(sh_cmd: &str, cwd_file: &Path) -> String {
     format!(
-        "__my_shell_report() {{ printf '%s' \"$PWD\" > {} 2>/dev/null; }}\ntrap __my_shell_report EXIT\n{}",
+        "__my_shell_report() {{ printf '%s\\0%s' \"$PWD\" \"$OLDPWD\" > {} 2>/dev/null; }}\ntrap __my_shell_report EXIT\n{}",
         sh_single_quote(&cwd_file.to_string_lossy()),
         sh_cmd
     )
@@ -561,52 +569,6 @@ fn bash_command(sh_cmd: &str, cwd_file: &Path) -> std::process::Command {
         });
     }
     command
-}
-
-/// 行中の各トークンに含まれるドット列 (`...` 以上) を相対パスに展開する。
-/// 変換が不要なら `None` を返す。
-fn expand_dot_args(line: &str) -> Option<String> {
-    let mut changed = false;
-    let result: Vec<String> = line
-        .split_whitespace()
-        .map(|t| match expand_dot_token(t) {
-            Some(exp) => {
-                changed = true;
-                exp
-            }
-            None => t.to_string(),
-        })
-        .collect();
-    if changed {
-        Some(result.join(" "))
-    } else {
-        None
-    }
-}
-
-/// トークンを `/` 区切りのコンポーネントに分け、3 個以上のドットだけからなる
-/// コンポーネントをドット数ぶんの `..` の連鎖に展開する (ドット 1 個 = 1 段上)。
-///
-/// 例: `...` → `../../..`、`.../` → `../../../`、`.../src` → `../../../src`。
-/// `.` / `..` は引数では標準の意味を保つため変えない。ドット以外を含む
-/// コンポーネント (`..foo` 等) も変えない。変換が無ければ `None`。
-fn expand_dot_token(token: &str) -> Option<String> {
-    if !token.contains('.') {
-        return None;
-    }
-    let mut changed = false;
-    let comps: Vec<String> = token
-        .split('/')
-        .map(|c| {
-            if c.len() >= 3 && c.bytes().all(|b| b == b'.') {
-                changed = true;
-                vec![".."; c.len()].join("/")
-            } else {
-                c.to_string()
-            }
-        })
-        .collect();
-    if changed { Some(comps.join("/")) } else { None }
 }
 
 fn split_first_word(s: &str) -> (&str, &str) {
@@ -908,18 +870,43 @@ mod tests {
 
     /// `with_cwd_report` で包んだ行を本物の bash で実行し、(終了ステータス, 書かれた cwd) を返す。
     /// シェル本体のカレントは変えない (子の bash の中だけで cd する)。
+    /// (終了ステータス, 書かれた PWD)。
     fn run_reported(cmd: &str) -> (i32, Option<String>) {
+        let (status, report) = run_reported_raw(cmd);
+        let cwd = report.map(|r| r.split('\0').next().unwrap_or_default().to_string());
+        (status, cwd)
+    }
+
+    /// (終了ステータス, 書かれた内容そのまま `PWD\0OLDPWD`)。
+    fn run_reported_raw(cmd: &str) -> (i32, Option<String>) {
         let file = new_cwd_file();
         let status = std::process::Command::new("bash")
             .arg("-c")
             .arg(with_cwd_report(cmd, &file))
+            // bash は実在しないディレクトリの OLDPWD を捨てるので、実在する場所を渡す。
+            .env("OLDPWD", "/usr")
             .status()
             .unwrap()
             .code()
             .unwrap();
-        let cwd = std::fs::read_to_string(&file).ok();
+        let report = std::fs::read_to_string(&file).ok();
         let _ = std::fs::remove_file(&file);
-        (status, cwd)
+        (status, report)
+    }
+
+    #[test]
+    fn cwd_report_includes_oldpwd() {
+        // bash 内の最後の cd の移動元が OLDPWD として書かれる。
+        assert_eq!(
+            run_reported_raw("cd /tmp && cd /etc").1.as_deref(),
+            Some("/etc\0/tmp")
+        );
+        // bash 内で cd しなければ、引き継いだ OLDPWD のまま。
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            run_reported_raw("true").1,
+            Some(format!("{}\0/usr", here.display()))
+        );
     }
 
     #[test]
@@ -1013,41 +1000,6 @@ mod tests {
         assert_eq!(split_first_word("  ls  -la  x"), ("ls", "-la  x"));
         assert_eq!(split_first_word("solo"), ("solo", ""));
         assert_eq!(split_first_word(""), ("", ""));
-    }
-
-    #[test]
-    fn expand_dot_token_cases() {
-        // 3 個以上のドット列 → ドット数ぶんの `..`。末尾スラッシュ・後続パスも対応。
-        assert_eq!(expand_dot_token("..."), Some("../../..".to_string()));
-        assert_eq!(expand_dot_token("...."), Some("../../../..".to_string()));
-        assert_eq!(expand_dot_token(".../"), Some("../../../".to_string()));
-        assert_eq!(
-            expand_dot_token(".../src"),
-            Some("../../../src".to_string())
-        );
-        assert_eq!(
-            expand_dot_token("..../a/b"),
-            Some("../../../../a/b".to_string())
-        );
-        // `.` / `..` / `../` と、ドット以外を含むコンポーネントは変えない。
-        assert_eq!(expand_dot_token("."), None);
-        assert_eq!(expand_dot_token(".."), None);
-        assert_eq!(expand_dot_token("../"), None);
-        assert_eq!(expand_dot_token("../foo"), None);
-        assert_eq!(expand_dot_token("..foo"), None);
-        assert_eq!(expand_dot_token("foo"), None);
-    }
-
-    #[test]
-    fn expand_dot_args_in_line() {
-        assert_eq!(expand_dot_args("ls .../"), Some("ls ../../../".to_string()));
-        assert_eq!(
-            expand_dot_args("cd .../src"),
-            Some("cd ../../../src".to_string())
-        );
-        // ドット列が無ければ変換しない (元の行をそのまま使う)。
-        assert_eq!(expand_dot_args("git status"), None);
-        assert_eq!(expand_dot_args("cd ../foo"), None);
     }
 
     #[test]

@@ -89,8 +89,8 @@ cargo run --release
 | `rep N CMD` | `CMD` を `N` 回繰り返し実行。`CMD` は分割・展開せず毎回そのまま実行（クォート・パイプ・`$VAR` 可）。Ctrl+C で打ち切り |
 | `copy [CMD]` | X11 のクリップボードへコピー。引数なしは `Ctrl+G` の先頭（直近に引数で使った実在パスの絶対パス）、`copy CMD` または `CMD \| copy` は `CMD` の出力を表示しつつ末尾の改行を除いてコピー（`copy readlink -f foo`、`echo hello \| copy`） |
 | `abbr FROM TO` | 略語を定義（Space／実行時に展開、fish 風の視覚展開） |
-| `alias FROM TO` | エイリアスを定義（実行時に先頭トークンを展開） |
-| `set VAR VAL` / `setenv VAR VAL` | 環境変数を設定（`set -x VAR VAL` や `set VAR = VAL` など他シェルの書き方はエラー） |
+| `alias FROM TO` | エイリアスを定義（実行時に先頭トークンを展開）。bash の書き方 `alias ll='ls -l'` も可。引数なし・`alias -p` は bash が一覧を表示 |
+| `set VAR VAL` / `setenv VAR VAL` | 環境変数を設定。`set -e` など `set VAR VAL` の形でないものは bash の `set` として実行（`setenv` は他シェルの書き方をエラーにする） |
 | `source-env FILE [SHELL]` | 別シェルで設定ファイルを source し、その環境変数を取り込む（シェルは拡張子・shebang から自動判別、明示も可） |
 | `jobs` | 停止/バックグラウンドのジョブ一覧を表示 |
 | `fg [ID/タグ]` / `bg [ID/タグ]` | ジョブを再開。ジョブが 1 つなら即確定、タグ指定で 1 件に絞れれば即確定、それ以外はピッカー |
@@ -118,9 +118,8 @@ git の状態は `$MY_SHELL_GIT` で参照できる。詳しくは [MANUAL](MANU
 - `~` / `~/...`: ホームディレクトリ（ビルトイン引数で展開）
 - `$VAR` / `${VAR}` / `$$` / `$?`: 環境変数・PID・直前の終了ステータス
   （外部コマンドでは `bash` 側が、ビルトイン引数では本体が展開する）
-- `.` / `..` / `...` ...: 独自仕様で **ドット 1 個 = 1 段上** に展開
-  - コマンド位置（行全体がドット列）→ `.` → `cd ..`、`..` → `cd ../..`、`...` → `cd ../../..`。
-  - 引数位置（例: `ls ...`）→ 3 個以上のドット列だけを展開（`ls ../../..`）。引数の `.` / `..` は標準の意味のまま。
+- `.` / `..` / `...` ...: 行全体がドット列なら、独自仕様で **ドット 1 個 = 1 段上** の `cd` に変換
+  （`.` → `cd ..`、`..` → `cd ../..`、`...` → `cd ../../..`）。引数の中のドット列は変えない（bash と同じ）。
 
 # 文書
 [Rustdoc](https://yoshizawashogo.github.io/my_shell_using_crates/my_shell_using_crates/index.html)
