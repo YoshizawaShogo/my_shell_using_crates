@@ -169,6 +169,7 @@ pub fn run_foreground(
     settle(outcome, pid, cmd, None, cwd_file, ctx);
     // settle がカレントを移すとタイトルも既定に戻るので、結果はその後に出す。
     let status = (!stopped).then_some(ctx.last_status);
+    ctx.last_duration = (!stopped).then(|| started.elapsed());
     crate::term::finish_title(cmd, status, started.elapsed());
     Ok(())
 }
@@ -213,6 +214,7 @@ pub fn fg(arg: Option<&str>, ctx: &mut ShellContext) -> io::Result<()> {
     settle(outcome, job.pgid, &job.cmd, Some(job.id), job.cwd_file, ctx);
     // 所要時間は fg で再開してからの時間 (止めていた間は数えない)。
     let status = (!stopped).then_some(ctx.last_status);
+    ctx.last_duration = (!stopped).then(|| resumed.elapsed());
     crate::term::finish_title(&job.cmd, status, resumed.elapsed());
     Ok(())
 }

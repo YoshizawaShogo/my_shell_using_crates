@@ -265,13 +265,23 @@ impl Shell {
     /// までの後処理をまとめて行う。`ExecuteCommand` (単一行) と `ExecutePasted`
     /// (複数行) の共通処理。終了要求 (`exit` ビルトイン) なら `Exit` を積む。
     fn finish_execute(&mut self, cmd: String, pending: &mut Vec<ShellEvent>) -> io::Result<bool> {
+        self.ctx.last_duration = None;
         execute_command(&cmd, &mut self.ctx, true)?;
         // マルチライン (ペーストされたスクリプト) は履歴に残さない。履歴一覧・Ctrl+R の
         // レイアウトが崩れるうえ、複数行コマンドを後から再利用することはまずないため。
         if !cmd.trim().is_empty() && !cmd.contains('\n') {
             self.history.add(&cmd);
         }
+        // 失敗したら `↳ exit N`。長いコマンド (term::LONG_COMMAND 以上) は所要時間も添え、
+        // 成功でも `↳ 2m03s` を出す (タブのタイトルの結果はキー入力で消えるので、後から
+        // スクロールして見返せるように)。どちらも出力の最後の 1 行にまとめる。
+        let long = self
+            .ctx
+            .last_duration
+            .filter(|d| *d >= term::LONG_COMMAND)
+            .map(term::format_elapsed);
         if self.ctx.last_status != 0 {
+            let duration = long.map(|d| format!(" ({})", d)).unwrap_or_default();
             execute!(
                 stdout(),
                 SetForegroundColor(Color::Rgb {
@@ -279,7 +289,14 @@ impl Shell {
                     g: 0x78,
                     b: 0x78
                 }),
-                Print(format!("↳ exit {}\r\n", self.ctx.last_status)),
+                Print(format!("↳ exit {}{}\r\n", self.ctx.last_status, duration)),
+                ResetColor,
+            )?;
+        } else if let Some(d) = long {
+            execute!(
+                stdout(),
+                SetForegroundColor(Color::DarkGrey),
+                Print(format!("↳ {}\r\n", d)),
                 ResetColor,
             )?;
         }

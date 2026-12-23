@@ -158,21 +158,21 @@ pub fn reset_title() {
     set_title(&cwd_title());
 }
 
-/// これ以上かかったコマンドは、終わった後も結果をタイトルに残す。短いコマンドまで
-/// 残すと、`ls` のたびに印が出てうるさいため。
-const RESULT_TITLE_MIN: Duration = Duration::from_secs(10);
+/// これ以上かかったコマンドを「長いコマンド」として、終わった後も結果をタイトルに残し、
+/// 出力の後に所要時間を出す。短いコマンドまで出すと、`ls` のたびに出てうるさいため。
+pub const LONG_COMMAND: Duration = Duration::from_secs(10);
 
 /// 結果をタイトルに残しているか ([`clear_result_title`] で既定へ戻す)。
 static RESULT_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// 外部コマンドが前面で終わったときのタイトル。
 ///
-/// [`RESULT_TITLE_MIN`] 以上かかったものは `✅ cmd 2m03s @ dir` / `❌ cmd exit 2 @ dir`
+/// [`LONG_COMMAND`] 以上かかったものは `✅ cmd 2m03s @ dir` / `❌ cmd exit 2 @ dir`
 /// にして、次にキーを押すまで残す (戻ってきたときに、どのタブで何が終わったかが分かる
 /// ように)。短いものと、Ctrl+Z で止めたもの (`status` が `None`) はすぐ既定へ戻す。
 pub fn finish_title(cmd: &str, status: Option<i32>, elapsed: Duration) {
     match status {
-        Some(status) if elapsed >= RESULT_TITLE_MIN => {
+        Some(status) if elapsed >= LONG_COMMAND => {
             set_title(&result_title(
                 command_name(cmd),
                 status,
@@ -207,7 +207,7 @@ fn result_title(name: &str, status: i32, elapsed: Duration, dir: &str) -> String
 }
 
 /// 所要時間を `12s` / `2m03s` / `1h02m` の形にする。
-fn format_elapsed(elapsed: Duration) -> String {
+pub fn format_elapsed(elapsed: Duration) -> String {
     let s = elapsed.as_secs();
     if s < 60 {
         format!("{}s", s)

@@ -48,6 +48,9 @@ pub struct ShellContext {
     /// exit ビルトインが要求した終了ステータス (None = 終了要求なし)。
     /// main.rs のイベントループが拾ってシェルを終了させる。
     pub exit_status: Option<i32>,
+    /// 直前に前面で実行した外部コマンドが終わるまでにかかった時間。Ctrl+Z で止めたときと、
+    /// 外部コマンドを実行しなかったときは None。`fg` で再開したものは再開からの時間。
+    pub last_duration: Option<std::time::Duration>,
     /// `copy` が使う X11 クリップボード。最初のコピーで接続する (None = 未接続)。
     pub clipboard: Option<crate::clipboard::X11Clipboard>,
 }
@@ -64,6 +67,7 @@ impl Default for ShellContext {
             last_status: 0,
             jobs: Vec::new(),
             exit_status: None,
+            last_duration: None,
             clipboard: None,
         }
     }
