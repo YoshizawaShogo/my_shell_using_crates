@@ -5,6 +5,8 @@ use crossterm::style::Print;
 use crossterm::{cursor::SetCursorStyle, execute, terminal};
 use std::io::{self, stdout};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// 端末の raw mode を確実に後始末する RAII ガード。
 ///
@@ -139,17 +141,81 @@ fn cwd_title() -> String {
     }
 }
 
-/// 外部コマンド実行中のタイトルを `cmd名 @ dir` にする (子プロセス起動時に呼ぶ)。
+/// 外部コマンド実行中のタイトルを `⏳ cmd名 @ dir` にする (子プロセス起動時に呼ぶ)。
 /// コマンド名は先頭トークンだけ、ディレクトリはフルパスではなく末尾の名前だけを出す
 /// (どちらもフルだとタイトルが長くなりすぎるため)。
+///
+/// 長いコマンドを流したまま別のタブを見ているときに、どのタブで何が動いているかを
+/// タブの見出しで探せるようにするのが目的。印は絵文字にしている。タイトルの文字に色は
+/// 付けられないが、絵文字なら多くの端末のタブでカラーで出るため。
 pub fn set_running_title(cmd: &str) {
-    let name = cmd.split_whitespace().next().unwrap_or(cmd);
-    set_title(&format!("{} @ {}", name, cwd_title()));
+    set_title(&format!("⏳ {} @ {}", command_name(cmd), cwd_title()));
 }
 
-/// タイトルを既定 (末尾ディレクトリ名) へ戻す (外部コマンド終了時に呼ぶ)。
+/// タイトルを既定 (末尾ディレクトリ名) へ戻す。
 pub fn reset_title() {
+    RESULT_SHOWN.store(false, Ordering::Relaxed);
     set_title(&cwd_title());
+}
+
+/// これ以上かかったコマンドは、終わった後も結果をタイトルに残す。短いコマンドまで
+/// 残すと、`ls` のたびに印が出てうるさいため。
+const RESULT_TITLE_MIN: Duration = Duration::from_secs(10);
+
+/// 結果をタイトルに残しているか ([`clear_result_title`] で既定へ戻す)。
+static RESULT_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// 外部コマンドが前面で終わったときのタイトル。
+///
+/// [`RESULT_TITLE_MIN`] 以上かかったものは `✅ cmd 2m03s @ dir` / `❌ cmd exit 2 @ dir`
+/// にして、次にキーを押すまで残す (戻ってきたときに、どのタブで何が終わったかが分かる
+/// ように)。短いものと、Ctrl+Z で止めたもの (`status` が `None`) はすぐ既定へ戻す。
+pub fn finish_title(cmd: &str, status: Option<i32>, elapsed: Duration) {
+    match status {
+        Some(status) if elapsed >= RESULT_TITLE_MIN => {
+            set_title(&result_title(
+                command_name(cmd),
+                status,
+                elapsed,
+                &cwd_title(),
+            ));
+            RESULT_SHOWN.store(true, Ordering::Relaxed);
+        }
+        _ => reset_title(),
+    }
+}
+
+/// [`finish_title`] で残した結果を消して既定へ戻す。プロンプトでキー入力・貼り付けを
+/// 受けたとき (= ユーザーがこのタブに戻ってきたとき) に呼ぶ。
+pub fn clear_result_title() {
+    if RESULT_SHOWN.load(Ordering::Relaxed) {
+        reset_title();
+    }
+}
+
+fn command_name(cmd: &str) -> &str {
+    cmd.split_whitespace().next().unwrap_or(cmd)
+}
+
+/// 結果のタイトル。成功は所要時間を、失敗は終了ステータスを添える。
+fn result_title(name: &str, status: i32, elapsed: Duration, dir: &str) -> String {
+    if status == 0 {
+        format!("✅ {} {} @ {}", name, format_elapsed(elapsed), dir)
+    } else {
+        format!("❌ {} exit {} @ {}", name, status, dir)
+    }
+}
+
+/// 所要時間を `12s` / `2m03s` / `1h02m` の形にする。
+fn format_elapsed(elapsed: Duration) -> String {
+    let s = elapsed.as_secs();
+    if s < 60 {
+        format!("{}s", s)
+    } else if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}m", s / 3600, s % 3600 / 60)
+    }
 }
 
 /// OSC 7 の URI 用エンコード。非予約文字 (RFC 3986) と `/` 以外を `%XX` にする。
@@ -181,4 +247,36 @@ pub fn setup_signal_handlers() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_title_marks_success_and_failure() {
+        let d = |s| Duration::from_secs(s);
+        assert_eq!(
+            result_title("tar", 0, d(123), "proj"),
+            "✅ tar 2m03s @ proj"
+        );
+        assert_eq!(
+            result_title("make", 2, d(15), "proj"),
+            "❌ make exit 2 @ proj"
+        );
+        assert_eq!(
+            result_title("sleep", 130, d(20), "/"),
+            "❌ sleep exit 130 @ /"
+        );
+    }
+
+    #[test]
+    fn elapsed_is_short_and_readable() {
+        let d = |s| Duration::from_secs(s);
+        assert_eq!(format_elapsed(d(9)), "9s");
+        assert_eq!(format_elapsed(d(59)), "59s");
+        assert_eq!(format_elapsed(d(60)), "1m00s");
+        assert_eq!(format_elapsed(d(3599)), "59m59s");
+        assert_eq!(format_elapsed(d(3720)), "1h02m");
+    }
 }

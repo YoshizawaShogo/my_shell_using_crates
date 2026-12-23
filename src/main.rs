@@ -536,7 +536,12 @@ fn run() -> io::Result<i32> {
         // まま取り残されても、ここで raw を張り直し端末所有権を奪い返すので、Ctrl+C 等が
         // 効かなくなった状態から確実に立ち直る。
         term::reassert_terminal();
-        let mut pending = match event::read()? {
+        let event = event::read()?;
+        // 長いコマンドの結果をタイトルに残していたら、戻ってきて何か打った時点で消す。
+        if matches!(event, Event::Key(_) | Event::Paste(_)) {
+            term::clear_result_title();
+        }
+        let mut pending = match event {
             Event::Key(key) => handle_key(&mut shell.ed, key),
             // ブラケットペースト: 改行入りでも 1 イベントで届く。
             // 1 行なら挿入するだけ (実行は従来どおりユーザーの Enter を待つ)。
