@@ -147,8 +147,18 @@ pub fn execute_command(cmd: &str, ctx: &mut ShellContext, interactive: bool) -> 
         // bash の書き方なので、下の外部コマンド経路で bash に任せる。
         if !crate::builtin::defers_to_bash(name, &expanded) {
             let str_args: Vec<&str> = expanded.iter().map(|s| s.as_str()).collect();
+            // fg は前面に戻したジョブの終了ステータスを (job::settle が) last_status に入れる
+            // ので、成功してもそれを残す。ジョブを選ばずに終わったとき用に 0 にしておく。
+            let keeps_job_status = name == "fg";
+            if keeps_job_status {
+                ctx.last_status = 0;
+            }
             let status = builtin(&str_args, ctx);
-            ctx.last_status = if status.is_ok() { 0 } else { 1 };
+            ctx.last_status = match status {
+                Ok(()) if keeps_job_status => ctx.last_status,
+                Ok(()) => 0,
+                Err(_) => 1,
+            };
             if let Err(e) = status {
                 execute!(stdout(), Print(format!("{}: {}\r\n", name, e)))?;
             }
