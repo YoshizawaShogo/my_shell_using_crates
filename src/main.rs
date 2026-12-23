@@ -16,7 +16,7 @@ use crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyModifiers},
     execute,
-    style::{Color, Print, ResetColor, SetForegroundColor},
+    style::{Color, Print, ResetColor, SetForegroundColor, Stylize},
     terminal::{self, Clear, ClearType},
 };
 use std::io::{self, stdout};
@@ -94,18 +94,28 @@ impl Shell {
 
     /// fuzzy ピッカーを開く。ピッカー内で別種別のキー (Ctrl+R/T/G/P) が押されたら
     /// プロンプトへ戻らずその場で切り替え、クエリを引き継ぐ。
-    fn show_picker(&mut self, kind: PickerKind, pending: &mut Vec<ShellEvent>) -> io::Result<()> {
+    ///
+    /// `copy` は Ctrl+Y で開いたコピー用ピッカー。入力が空でもディレクトリに絞らず、
+    /// Enter で選んだものを (パスなら絶対パスで) コピーし、入力行は変えない。切り替えても
+    /// コピー用のまま。どのピッカーでも、中で Ctrl+Y を押せば挿入せずにコピーする。
+    fn show_picker(
+        &mut self,
+        kind: PickerKind,
+        copy: bool,
+        pending: &mut Vec<ShellEvent>,
+    ) -> io::Result<()> {
         execute!(stdout(), Print("\r\n"))?;
         self.ed.note_newline();
+        let _copy_mode = copy.then(selector::CopyMode::enter);
         let mut kind = kind;
         // 切り替え時に引き継ぐクエリ。None なら各ピッカーの既定の初期クエリを使う。
         let mut carried: Option<String> = None;
         loop {
             let sel = match kind {
-                PickerKind::History => self.pick_history(carried.take()),
-                PickerKind::Files => self.pick_file(carried.take()),
-                PickerKind::Recent => self.pick_path(PickerKind::Recent, carried.take()),
-                PickerKind::DirStack => self.pick_path(PickerKind::DirStack, carried.take()),
+                PickerKind::History => self.pick_history(carried.take(), copy),
+                PickerKind::Files => self.pick_file(carried.take(), copy),
+                PickerKind::Recent => self.pick_path(PickerKind::Recent, carried.take(), copy),
+                PickerKind::DirStack => self.pick_path(PickerKind::DirStack, carried.take(), copy),
                 // ジョブ選択はキーバインドから開かないのでここには来ない
                 PickerKind::Jobs => Ok(Selection::Dismissed),
             };
@@ -113,6 +123,10 @@ impl Shell {
                 Ok(Selection::Switch(next, query)) => {
                     kind = next;
                     carried = Some(query);
+                }
+                Ok(Selection::Copy(text)) => {
+                    self.copy_from_picker(&text)?;
+                    break;
                 }
                 Ok(_) => break,
                 Err(e) => {
@@ -125,12 +139,29 @@ impl Shell {
         Ok(())
     }
 
+    /// ピッカーで選んだものをクリップボードへコピーし、結果をプロンプトの位置に 1 行出す
+    /// (その下にプロンプトを描き直す)。
+    fn copy_from_picker(&mut self, text: &str) -> io::Result<()> {
+        let line = match exec::set_clipboard(text, &mut self.ctx) {
+            Ok(()) => format!("↳ copied {}", text).dark_grey().to_string(),
+            Err(e) => format!("copy: {} (not copied: {})", e, text),
+        };
+        editor::print_line_over_prompt(&mut self.ed, &line)
+    }
+
     /// Ctrl+R: 履歴ピッカー。選んだコマンドで入力行を置き換える。
-    fn pick_history(&mut self, carried: Option<String>) -> io::Result<Selection> {
+    fn pick_history(&mut self, carried: Option<String>, copy: bool) -> io::Result<Selection> {
         // 他端末が直前に追記した履歴を取り込んでから開く
         self.history.reload();
-        let query = carried.unwrap_or_else(|| self.ed.line().to_string());
-        let sel = completion::fzf_history(&query, &self.history)?;
+        // コピー用では入力行を検索語にしない (入力行とは関係なく探すため)。
+        let query = carried.unwrap_or_else(|| {
+            if copy {
+                String::new()
+            } else {
+                self.ed.line().to_string()
+            }
+        });
+        let sel = copy_on_enter(completion::fzf_history(&query, &self.history)?, copy);
         if let Selection::Chosen(s) = &sel {
             self.ed.set(s.clone());
         }
@@ -138,10 +169,11 @@ impl Shell {
     }
 
     /// Ctrl+T: cwd 以下のファイル/ディレクトリピッカー。
-    fn pick_file(&mut self, carried: Option<String>) -> io::Result<Selection> {
+    fn pick_file(&mut self, carried: Option<String>, copy: bool) -> io::Result<Selection> {
         let cwd = std::env::current_dir().unwrap_or_default();
-        // 入力が空のときは cd モード: ディレクトリのみ列挙し `cd <path>` で挿入する。
-        let empty = self.ed.is_empty();
+        // 入力が空のときは cd モード: ディレクトリのみ列挙し `cd <path>` で挿入する
+        // (コピー用ピッカーでは絞らない)。
+        let empty = self.ed.is_empty() && !copy;
         // カーソル前のトークンを取得（owned にして借用を切る）
         let token = completion::current_token(&self.ed.line()[..self.ed.cursor()]).to_owned();
         // トークンに '/' が含まれる場合はそのディレクトリをルートにし、残りを初期クエリに
@@ -158,13 +190,23 @@ impl Shell {
         let initial_query = carried.or(token_query);
         // 行頭のコマンドが cd のとき、または入力が空のときはディレクトリのみに絞る
         let dirs_only = empty
-            || self
-                .ed
-                .line()
-                .split_whitespace()
-                .next()
-                .is_some_and(|cmd| cmd == "cd");
-        let sel = completion::fzf_files(&root, initial_query.as_deref(), dirs_only)?;
+            || !copy
+                && self
+                    .ed
+                    .line()
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|cmd| cmd == "cd");
+        let sel = copy_on_enter(
+            completion::fzf_files(&root, initial_query.as_deref(), dirs_only)?,
+            copy,
+        );
+        // 候補は root からの相対パスなので、コピーするときは絶対パスにする。
+        if let Selection::Copy(s) = sel {
+            let path = root.join(s.strip_prefix("./").unwrap_or(&s));
+            let path = path.canonicalize().unwrap_or(path);
+            return Ok(Selection::Copy(path.to_string_lossy().into_owned()));
+        }
         if let Selection::Chosen(s) = &sel {
             if let Some(ref dir) = dir_part {
                 self.ed.delete_before_cursor(token.len());
@@ -181,10 +223,15 @@ impl Shell {
     }
 
     /// Ctrl+G / Ctrl+P: 記録パス (MRU) / ディレクトリスタックのピッカー。
-    fn pick_path(&mut self, kind: PickerKind, carried: Option<String>) -> io::Result<Selection> {
+    fn pick_path(
+        &mut self,
+        kind: PickerKind,
+        carried: Option<String>,
+        copy: bool,
+    ) -> io::Result<Selection> {
         // 入力が空のときは cd 先選択モード: 候補をディレクトリのみに絞り、
-        // 選択結果を `cd <path>` として挿入する。
-        let prepend_cd = self.ed.is_empty();
+        // 選択結果を `cd <path>` として挿入する (コピー用ピッカーでは絞らない)。
+        let prepend_cd = self.ed.is_empty() && !copy;
         let candidates: Vec<PathBuf> = if kind == PickerKind::DirStack {
             // dir_stack は古い順 (末尾が直近) なので逆順でピッカーへ渡す
             self.ctx.dir_stack.iter().rev().cloned().collect()
@@ -199,7 +246,11 @@ impl Shell {
                 .map(|rp| rp.path.clone())
                 .collect()
         };
-        let sel = completion::fzf_paths(&candidates, carried.as_deref(), kind)?;
+        // 候補はどちらも絶対パスなので、コピーはそのまま渡す。
+        let sel = copy_on_enter(
+            completion::fzf_paths(&candidates, carried.as_deref(), kind)?,
+            copy,
+        );
         if let Selection::Chosen(s) = &sel {
             if prepend_cd {
                 self.ed.insert_str(&format!("cd {}", s));
@@ -357,8 +408,11 @@ impl Shell {
                     Selection::Chosen(choice) => {
                         self.ed.apply_completion(choice, &suffix);
                     }
-                    // グリッドメニューは Switch を返さない
-                    Selection::Aborted | Selection::Dismissed | Selection::Switch(..) => {}
+                    // グリッドメニューは Switch / Copy を返さない
+                    Selection::Aborted
+                    | Selection::Dismissed
+                    | Selection::Switch(..)
+                    | Selection::Copy(_) => {}
                     Selection::InsertChar(c) => self.ed.insert(c),
                     Selection::Backspace => self.ed.backspace(),
                 }
@@ -447,10 +501,15 @@ impl Shell {
                 pending.push(ShellEvent::RedrawPrompt);
             }
 
-            ShellEvent::ShowHistoryFzf => self.show_picker(PickerKind::History, pending)?,
-            ShellEvent::ShowFileFzf => self.show_picker(PickerKind::Files, pending)?,
-            ShellEvent::ShowRecentPathFzf => self.show_picker(PickerKind::Recent, pending)?,
-            ShellEvent::ShowDirStackFzf => self.show_picker(PickerKind::DirStack, pending)?,
+            ShellEvent::ShowHistoryFzf => self.show_picker(PickerKind::History, false, pending)?,
+            ShellEvent::ShowFileFzf => self.show_picker(PickerKind::Files, false, pending)?,
+            ShellEvent::ShowRecentPathFzf => {
+                self.show_picker(PickerKind::Recent, false, pending)?
+            }
+            ShellEvent::ShowDirStackFzf => {
+                self.show_picker(PickerKind::DirStack, false, pending)?
+            }
+            ShellEvent::ShowCopyPicker => self.show_picker(PickerKind::Recent, true, pending)?,
 
             ShellEvent::InsertSpace => {
                 try_expand_abbr(&mut self.ed, &self.ctx.abbrs);
@@ -733,6 +792,14 @@ fn confirm_multiline_paste(ed: &mut LineEditor, lines: &[String]) -> io::Result<
 
 /// バッファがちょうど 1 トークン (= abbr キー) のとき展開してバッファを書き換える。
 /// Space 押下時に呼ぶ (fish と同じ視覚展開)。
+/// コピー用ピッカー (Ctrl+Y で開いたもの) では、Enter の確定もコピーとして扱う。
+fn copy_on_enter(sel: Selection, copy: bool) -> Selection {
+    match sel {
+        Selection::Chosen(s) if copy => Selection::Copy(s),
+        other => other,
+    }
+}
+
 fn try_expand_abbr(ed: &mut LineEditor, abbrs: &HashMap<String, String>) {
     // カーソルが行末でなければ展開しない
     if ed.cursor() != ed.line().len() {

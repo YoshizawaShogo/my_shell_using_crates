@@ -262,6 +262,28 @@ pub fn paste_lines(data: &str) -> Vec<String> {
 ///   行 H : user@host ~/path (branch hash)  ← ヘッダ行
 ///   行 H+1: \[入力バッファ\]              ← 入力行 (折り返し可)
 ///
+/// プロンプトの描画を消し、その位置に `line` を 1 行出す。続く [`redraw_prompt`] は
+/// その下にプロンプトを描き直す。ピッカーからコピーした結果のような 1 行の報告を、
+/// プロンプトを画面に二重に残さずに出すため。消し方は [`redraw_prompt`] の 1. と同じ。
+pub fn print_line_over_prompt(ed: &mut LineEditor, line: &str) -> io::Result<()> {
+    if ed.lines_above_cursor > 0 {
+        queue!(stdout(), cursor::MoveUp(ed.lines_above_cursor))?;
+    }
+    queue!(
+        stdout(),
+        cursor::MoveToColumn(0),
+        Clear(ClearType::CurrentLine),
+        cursor::SavePosition,
+        cursor::MoveDown(1),
+        Clear(ClearType::FromCursorDown),
+        cursor::RestorePosition,
+        Print(line),
+        Print("\r\n"),
+    )?;
+    ed.lines_above_cursor = 0;
+    stdout().flush()
+}
+
 /// `lines_above_cursor` は行 H からカーソル行までの距離を保持し、
 /// 次回の `MoveUp` でヘッダ先頭に戻るために使う。
 pub fn redraw_prompt(

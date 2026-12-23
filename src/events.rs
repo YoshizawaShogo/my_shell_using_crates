@@ -24,6 +24,8 @@ pub enum ShellEvent {
     ShowFileFzf,
     ShowRecentPathFzf,
     ShowDirStackFzf,
+    /// Ctrl+Y: コピー用ピッカー (記録パスを全種類出し、Enter でコピー)。
+    ShowCopyPicker,
     HistoryPrev,
     HistoryNext,
     /// Space キー押下。main.rs で abbr 展開を試みてからスペースを挿入する。
@@ -93,6 +95,7 @@ pub fn handle_key(ed: &mut LineEditor, key: KeyEvent) -> Vec<ShellEvent> {
         KeyCode::Char('g') if ctrl => vec![ShellEvent::ShowRecentPathFzf],
         KeyCode::Char('r') if ctrl => vec![ShellEvent::ShowHistoryFzf],
         KeyCode::Char('t') if ctrl => vec![ShellEvent::ShowFileFzf],
+        KeyCode::Char('y') if ctrl => vec![ShellEvent::ShowCopyPicker],
 
         KeyCode::Tab => vec![ShellEvent::ShowCompletion],
         // ゴースト消去・abbr 展開は main.rs 側で行うため take() しない

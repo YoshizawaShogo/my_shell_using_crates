@@ -334,7 +334,7 @@ fn capture_command(prelude: &str, last_status: i32, cmd: &str, out_file: &Path) 
 
 /// クリップボードへ `text` を置く。X サーバーへは最初のコピーのときに接続し、以後は
 /// その接続 (と応答用スレッド) を使い続ける。
-fn set_clipboard(text: &str, ctx: &mut ShellContext) -> io::Result<()> {
+pub(crate) fn set_clipboard(text: &str, ctx: &mut ShellContext) -> io::Result<()> {
     if ctx.clipboard.is_none() {
         ctx.clipboard = crate::clipboard::X11Clipboard::spawn();
     }

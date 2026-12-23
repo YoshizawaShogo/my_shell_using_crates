@@ -10,6 +10,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use std::io::{self, Write, stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -24,6 +25,28 @@ pub enum Selection {
     Backspace,        // メニュー中に Backspace → 削除してメニュー閉じ
     /// ピッカー中に別ピッカーのキーを押した → その種別へ切り替える (String は現在のクエリ)
     Switch(PickerKind, String),
+    /// ピッカー中に Ctrl+Y → 選んでいる候補を、挿入せずにクリップボードへコピーする
+    Copy(String),
+}
+
+/// Ctrl+Y で開いたコピー用ピッカーの間だけ立てる。右端の種別表示に `copy` を添え、
+/// Enter で挿入ではなくコピーされることを示す。
+static COPY_MODE: AtomicBool = AtomicBool::new(false);
+
+/// コピー用ピッカーを開いている間の印。生きている間だけ [`COPY_MODE`] を立てる。
+pub struct CopyMode;
+
+impl CopyMode {
+    pub fn enter() -> Self {
+        COPY_MODE.store(true, Ordering::Relaxed);
+        CopyMode
+    }
+}
+
+impl Drop for CopyMode {
+    fn drop(&mut self) {
+        COPY_MODE.store(false, Ordering::Relaxed);
+    }
 }
 
 // ─── ピッカー種別 ─────────────────────────────────────────────────────────────
@@ -775,6 +798,13 @@ fn run_picker(
                 outcome = Selection::Aborted;
                 break;
             }
+            // Ctrl+Y: 選んでいる候補を挿入せずにコピーする (ジョブ選択では使わない)。
+            KeyCode::Char('y') if ctrl && kind.switchable() => {
+                if let Some(s) = filtered.get(selected) {
+                    outcome = Selection::Copy(s.clone());
+                }
+                break;
+            }
             KeyCode::Esc => break,
             KeyCode::Enter => {
                 if let Some(s) = filtered.get(selected) {
@@ -986,11 +1016,14 @@ fn draw_picker(
     // 右端に「種別 マッチ数/総数」を表示。走査途中は総数の後ろに … を付ける。
     // 種別 (history/files/recent/dirstack) は今どのピッカーを開いているかの目印。
     // 除外していたもの (gitignore・隠しファイル) から出しているときは `+ignored` を付ける。
-    let label = if status.fallback {
+    let mut label = if status.fallback {
         format!("{}+ignored", kind.label())
     } else {
         kind.label().to_string()
     };
+    if COPY_MODE.load(Ordering::Relaxed) {
+        label.push_str(" copy");
+    }
     let count_str = format!(
         "{}/{}{}",
         filtered.len(),
