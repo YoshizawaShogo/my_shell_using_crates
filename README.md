@@ -7,6 +7,37 @@
 カスタマイズの必要がなく、便利なシェルが欲しい。
 ただし、環境変数、alias、abbrは例外とする。
 
+# ダウンロード
+
+[Releases](https://github.com/YoshizawaShogo/my_shell_using_crates/releases) の
+`my_shell_using_crates-<版>-x86_64-unknown-linux-musl.tar.gz` を使う。Linux（x86_64）向けで、
+musl で静的リンクしているので、glibc の版に左右されずに古い Linux でも動く。実行ファイルは
+GitHub Actions がこのリポジトリのソースから作っている。ダウンロードで実行権限が落ちないよう、
+tar.gz にまとめて配っている。
+
+ダウンロードしたものが同じファイルかは、Releases の `SHA256SUMS` を同じフォルダに置いて確かめる。
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+[GitHub CLI](https://cli.github.com/) があれば、このリポジトリで作られたものだという証明書も確かめられる。
+
+```sh
+gh attestation verify my_shell_using_crates-v0.1.0-x86_64-unknown-linux-musl.tar.gz --repo YoshizawaShogo/my_shell_using_crates
+```
+
+展開して、`PATH` の通った場所に置く。
+
+```sh
+tar xzf my_shell_using_crates-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+install -m 755 my_shell_using_crates-v0.1.0-x86_64-unknown-linux-musl/my_shell_using_crates ~/.local/bin/
+```
+
+新しい版を配るときは、`Cargo.toml` の `version` を上げてコミットし、同じ番号のタグ（`v0.1.0` など）を
+push する。タグを push したときだけ、GitHub Actions が実行ファイルを作って Releases に置く
+（[`.github/workflows/release.yml`](.github/workflows/release.yml)）。
+
 # 使い方
 
 ```sh

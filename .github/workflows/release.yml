@@ -1,0 +1,78 @@
+name: release
+
+# 版の印（v0.1.0 のようなタグ）を push したときだけ、Linux 向けの実行ファイルを作って Releases に置く。
+# ふだんの push では作らない（確認だけ。ci.yml）
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+env:
+  # musl で静的リンクし、古い Linux でも glibc の版に左右されずに動くようにする
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  # 作る係：依存クレートのビルドスクリプトも動くので、公開する権限は渡さない
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # 権限のある所で使う部品は、あとから中身を差し替えられないように、版の名前ではなくコミットで指定する
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: タグと Cargo.toml の版が同じか確かめる
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: stable
+          target: ${{ env.TARGET }}
+          # ほかの実行が残したキャッシュを、配る実行ファイルに混ぜない
+          cache: false
+      # 配るものと同じ musl で動かして確かめる
+      - run: cargo test --locked --target "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      # ダウンロードすると実行権限が落ちるので、権限ごと tar.gz にまとめて渡す
+      - name: tar.gz にまとめる
+        run: |
+          name="my_shell_using_crates-${GITHUB_REF_NAME}-${TARGET}"
+          mkdir "$name"
+          cp "target/${TARGET}/release/my_shell_using_crates" LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt "$name/"
+          tar --owner=0 --group=0 --numeric-owner -czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: my_shell_using_crates
+          path: my_shell_using_crates-*.tar.gz
+          if-no-files-found: error
+          # 置く係に渡すためだけ
+          retention-days: 1
+
+  # 置く係：できた tar.gz にハッシュ値と証明書を付けて、Releases に置く
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: my_shell_using_crates
+      - run: sha256sum my_shell_using_crates-*.tar.gz | tee SHA256SUMS
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: my_shell_using_crates-*.tar.gz
+      - name: Releases に置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Linux (x86_64) 向けの実行ファイルです。musl で静的リンクしているので、glibc の版に左右されずに動きます。SHA-256:"
+            echo
+            sed 's/^/    /' SHA256SUMS
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" my_shell_using_crates-*.tar.gz SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
